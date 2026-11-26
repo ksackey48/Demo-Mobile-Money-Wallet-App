@@ -1,0 +1,1054 @@
+
+import tkinter as tk
+from tkinter import ttk, messagebox, simpledialog
+import json
+from pathlib import Path
+from datetime import datetime, date
+
+
+# -------------------- SETTINGS --------------------
+
+DATA_FILE = Path(__file__).with_name("momo_data.json")
+
+BG = "#080B0A"
+PANEL = "#111916"
+GREEN = "#00D084"
+DARK_GREEN = "#009B62"
+WHITE = "#F2F7F4"
+GREY = "#9AA8A0"
+RED = "#FF5C5C"
+
+DAILY_LIMIT = 2000.00
+MERCHANT_FEE_RATE = 0.01
+
+
+# -------------------- CUSTOM ERRORS --------------------
+
+class InsufficientFundsError(Exception):
+    pass
+
+
+class LimitExceededError(Exception):
+    pass
+
+
+class AccountLockedError(Exception):
+    pass
+
+
+# -------------------- TRANSACTION CLASS --------------------
+
+class Transaction:
+
+    def __init__(
+        self,
+        timestamp,
+        kind,
+        amount,
+        fee=0,
+        balance_after=0,
+        note=""
+    ):
+        self.timestamp = timestamp
+        self.kind = kind
+        self.amount = float(amount)
+        self.fee = float(fee)
+        self.balance_after = float(balance_after)
+        self.note = note
+
+    def to_dict(self):
+        return {
+            "timestamp": self.timestamp,
+            "kind": self.kind,
+            "amount": self.amount,
+            "fee": self.fee,
+            "balance_after": self.balance_after,
+            "note": self.note
+        }
+
+    @classmethod
+    def from_dict(cls, item):
+        # Accept older saved transaction formats.
+        return cls(
+            timestamp=item.get(
+                "timestamp",
+                item.get("time", item.get("day", ""))
+            ),
+            kind=item.get("kind", item.get("type", "Transaction")),
+            amount=item.get("amount", 0),
+            fee=item.get("fee", 0),
+            balance_after=item.get(
+                "balance_after",
+                item.get("balance", 0)
+            ),
+            note=item.get("note", item.get("description", ""))
+        )
+
+
+# -------------------- ACCOUNT CLASS --------------------
+
+class Account:
+
+    def __init__(
+        self,
+        name,
+        phone,
+        balance,
+        pin,
+        transactions=None,
+        failed_attempts=0,
+        locked=False
+    ):
+        self.name = name
+        self.phone = phone
+        self.balance = float(balance)
+        self.pin = str(pin)
+
+        self.transactions = transactions or []
+        self.failed_attempts = int(failed_attempts)
+        self.locked = bool(locked)
+
+    def fee_for(self, amount):
+        return 0.0
+
+    def check_pin(self, entered_pin):
+
+        if self.locked:
+            raise AccountLockedError(
+                "This account is locked after 3 incorrect PIN attempts."
+            )
+
+        if str(entered_pin) != self.pin:
+            self.failed_attempts += 1
+
+            if self.failed_attempts >= 3:
+                self.locked = True
+                raise AccountLockedError(
+                    "You entered the wrong PIN 3 times. "
+                    "Your account is now locked."
+                )
+
+            remaining = 3 - self.failed_attempts
+
+            raise ValueError(
+                f"Incorrect PIN. You have {remaining} attempt(s) left."
+            )
+
+        self.failed_attempts = 0
+
+    def add_transaction(self, kind, amount, fee=0, note=""):
+
+        transaction = Transaction(
+            timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            kind=kind,
+            amount=amount,
+            fee=fee,
+            balance_after=self.balance,
+            note=note
+        )
+
+        self.transactions.append(transaction)
+
+    def deposit(self, amount):
+
+        if amount <= 0:
+            raise ValueError("Enter an amount greater than zero.")
+
+        self.balance += amount
+
+        self.add_transaction(
+            "Deposit",
+            amount,
+            note="Cash deposit"
+        )
+
+    def withdraw(self, amount):
+
+        if amount <= 0:
+            raise ValueError("Enter an amount greater than zero.")
+
+        fee = self.fee_for(amount)
+        total = amount + fee
+
+        if total > self.balance:
+            raise InsufficientFundsError(
+                "You do not have enough money for this withdrawal and fee."
+            )
+
+        self.balance -= total
+
+        self.add_transaction(
+            "Withdrawal",
+            amount,
+            fee,
+            "Cash withdrawal"
+        )
+
+    def daily_sent_amount(self):
+
+        today = date.today().isoformat()
+        total = 0
+
+        for transaction in self.transactions:
+            if transaction.kind == "Send":
+                transaction_date = transaction.timestamp[:10]
+
+                if transaction_date == today:
+                    total += transaction.amount
+
+        return total
+
+    def transfer_to(self, receiver, amount):
+
+        if amount <= 0:
+            raise ValueError("Enter an amount greater than zero.")
+
+        if receiver.phone == self.phone:
+            raise ValueError("You cannot send money to yourself.")
+
+        if self.locked or receiver.locked:
+            raise AccountLockedError(
+                "One of the accounts involved is locked."
+            )
+
+        if type(self) is Account:
+            remaining = DAILY_LIMIT - self.daily_sent_amount()
+
+            if amount > remaining:
+                raise LimitExceededError(
+                    f"Your daily sending limit is GH₵{DAILY_LIMIT:,.2f}.\n"
+                    f"You have GH₵{remaining:,.2f} remaining today."
+                )
+
+        fee = self.fee_for(amount)
+        total = amount + fee
+
+        if total > self.balance:
+            raise InsufficientFundsError(
+                "Insufficient balance, including transaction fee."
+            )
+
+        self.balance -= total
+        receiver.balance += amount
+
+        self.add_transaction(
+            "Send",
+            amount,
+            fee,
+            f"Sent to {receiver.name} ({receiver.phone})"
+        )
+
+        receiver.add_transaction(
+            "Receive",
+            amount,
+            0,
+            f"Received from {self.name} ({self.phone})"
+        )
+
+
+# -------------------- MERCHANT ACCOUNT --------------------
+
+class MerchantAccount(Account):
+
+    def fee_for(self, amount):
+        return amount * MERCHANT_FEE_RATE
+
+
+# -------------------- SAVE AND LOAD DATA --------------------
+
+def account_to_dict(account):
+
+    account_type = (
+        "merchant"
+        if isinstance(account, MerchantAccount)
+        else "personal"
+    )
+
+    return {
+        "name": account.name,
+        "phone": account.phone,
+        "balance": account.balance,
+        "pin": account.pin,
+        "account_type": account_type,
+        "failed_attempts": account.failed_attempts,
+        "locked": account.locked,
+        "transactions": [
+            transaction.to_dict()
+            for transaction in account.transactions
+        ]
+    }
+
+
+def account_from_dict(item):
+
+    transactions = [
+        Transaction.from_dict(transaction)
+        for transaction in item.get("transactions", [])
+    ]
+
+    account_type = str(
+        item.get("account_type", item.get("type", "personal"))
+    ).lower()
+
+    account_class = (
+        MerchantAccount
+        if account_type in ("merchant", "merchantaccount")
+        else Account
+    )
+
+    return account_class(
+        name=item.get("name", "Unknown"),
+        phone=item.get("phone", ""),
+        balance=item.get("balance", 0),
+        pin=item.get("pin", "0000"),
+        transactions=transactions,
+        failed_attempts=item.get("failed_attempts", 0),
+        locked=item.get("locked", False)
+    )
+
+
+def save_accounts(accounts):
+
+    data = [
+        account_to_dict(account)
+        for account in accounts
+    ]
+
+    with open(DATA_FILE, "w", encoding="utf-8") as file:
+        json.dump(data, file, indent=4)
+
+
+def load_accounts():
+
+    if not DATA_FILE.exists():
+        return []
+
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+
+        if isinstance(data, dict):
+            data = data.get("accounts", [])
+
+        return [
+            account_from_dict(item)
+            for item in data
+        ]
+
+    except (json.JSONDecodeError, TypeError, ValueError, KeyError) as error:
+        messagebox.showerror(
+            "Data Loading Error",
+            f"Could not read the saved wallet data:\n{error}"
+        )
+        return []
+
+
+# -------------------- MAIN APPLICATION --------------------
+
+class MoMoApp:
+
+    def __init__(self, root):
+
+        self.root = root
+        self.root.title("MoMo Wallet")
+        self.root.geometry("1050x720")
+        self.root.minsize(850, 600)
+        self.root.configure(bg=BG)
+
+        self.accounts = load_accounts()
+        self.current_account = None
+
+        self.setup_styles()
+        self.create_interface()
+        self.refresh_accounts()
+
+        if self.accounts:
+            self.account_box.current(0)
+            self.select_account()
+
+    # -------------------- STYLING --------------------
+
+    def setup_styles(self):
+
+        style = ttk.Style()
+        style.theme_use("clam")
+
+        style.configure(
+            "Treeview",
+            background=PANEL,
+            foreground=WHITE,
+            fieldbackground=PANEL,
+            rowheight=30,
+            borderwidth=0
+        )
+
+        style.configure(
+            "Treeview.Heading",
+            background=DARK_GREEN,
+            foreground=WHITE,
+            font=("Arial", 10, "bold")
+        )
+
+        style.map(
+            "Treeview",
+            background=[("selected", DARK_GREEN)],
+            foreground=[("selected", WHITE)]
+        )
+
+        style.configure(
+            "TCombobox",
+            fieldbackground=PANEL,
+            background=PANEL,
+            foreground=WHITE,
+            arrowcolor=GREEN
+        )
+
+    # -------------------- BUTTON HELPER --------------------
+
+    def make_button(self, parent, text, command, color=GREEN):
+
+        return tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg=color,
+            fg=BG if color == GREEN else WHITE,
+            activebackground=DARK_GREEN,
+            activeforeground=WHITE,
+            font=("Arial", 10, "bold"),
+            relief="flat",
+            cursor="hand2",
+            padx=14,
+            pady=9
+        )
+
+    # -------------------- INTERFACE --------------------
+
+    def create_interface(self):
+
+        header = tk.Frame(self.root, bg=BG)
+        header.pack(fill="x", padx=25, pady=18)
+
+        tk.Label(
+            header,
+            text="MoMo Wallet",
+            bg=BG,
+            fg=GREEN,
+            font=("Arial", 25, "bold")
+        ).pack(side="left")
+
+        tk.Label(
+            header,
+            text="YOUR MONEY. YOUR CONTROL.",
+            bg=BG,
+            fg=GREY,
+            font=("Arial", 9, "bold")
+        ).pack(side="right", pady=12)
+
+        # Account selection
+
+        account_frame = tk.Frame(self.root, bg=PANEL)
+        account_frame.pack(fill="x", padx=25, pady=8)
+
+        tk.Label(
+            account_frame,
+            text="Select Account",
+            bg=PANEL,
+            fg=WHITE,
+            font=("Arial", 11, "bold")
+        ).pack(side="left", padx=15, pady=15)
+
+        self.account_box = ttk.Combobox(
+            account_frame,
+            width=35,
+            state="readonly"
+        )
+        self.account_box.pack(side="left", padx=10)
+        self.account_box.bind(
+            "<<ComboboxSelected>>",
+            lambda event: self.select_account()
+        )
+
+        self.make_button(
+            account_frame,
+            "+ Register New Account",
+            self.register_account
+        ).pack(side="right", padx=15)
+
+        # Balance card
+
+        balance_frame = tk.Frame(
+            self.root,
+            bg=PANEL,
+            highlightbackground=DARK_GREEN,
+            highlightthickness=1
+        )
+        balance_frame.pack(fill="x", padx=25, pady=12)
+
+        tk.Label(
+            balance_frame,
+            text="AVAILABLE BALANCE",
+            bg=PANEL,
+            fg=GREY,
+            font=("Arial", 10, "bold")
+        ).pack(anchor="w", padx=20, pady=(15, 3))
+
+        self.balance_label = tk.Label(
+            balance_frame,
+            text="GH₵ 0.00",
+            bg=PANEL,
+            fg=GREEN,
+            font=("Arial", 30, "bold")
+        )
+        self.balance_label.pack(anchor="w", padx=20)
+
+        self.account_info = tk.Label(
+            balance_frame,
+            text="No account selected",
+            bg=PANEL,
+            fg=WHITE,
+            font=("Arial", 10)
+        )
+        self.account_info.pack(anchor="w", padx=20, pady=(3, 15))
+
+        # Money operations
+
+        operations = tk.Frame(self.root, bg=BG)
+        operations.pack(fill="x", padx=25, pady=12)
+
+        self.make_button(
+            operations,
+            "Deposit",
+            self.deposit
+        ).pack(side="left", padx=5)
+
+        self.make_button(
+            operations,
+            "Withdraw",
+            self.withdraw
+        ).pack(side="left", padx=5)
+
+        self.make_button(
+            operations,
+            "Send Money",
+            self.send_money
+        ).pack(side="left", padx=5)
+
+        self.make_button(
+            operations,
+            "Refresh",
+            self.refresh
+        ).pack(side="left", padx=5)
+
+        # Transaction history
+
+        tk.Label(
+            self.root,
+            text="Transaction History",
+            bg=BG,
+            fg=WHITE,
+            font=("Arial", 15, "bold")
+        ).pack(anchor="w", padx=25, pady=(15, 8))
+
+        table_frame = tk.Frame(self.root, bg=PANEL)
+        table_frame.pack(
+            fill="both",
+            expand=True,
+            padx=25,
+            pady=(0, 20)
+        )
+
+        columns = (
+            "time",
+            "kind",
+            "amount",
+            "fee",
+            "balance",
+            "note"
+        )
+
+        self.transaction_table = ttk.Treeview(
+            table_frame,
+            columns=columns,
+            show="headings"
+        )
+
+        headings = {
+            "time": "Date / Time",
+            "kind": "Type",
+            "amount": "Amount (GH₵)",
+            "fee": "Fee (GH₵)",
+            "balance": "Balance (GH₵)",
+            "note": "Description"
+        }
+
+        widths = {
+            "time": 145,
+            "kind": 90,
+            "amount": 110,
+            "fee": 90,
+            "balance": 120,
+            "note": 250
+        }
+
+        for column in columns:
+            self.transaction_table.heading(
+                column,
+                text=headings[column]
+            )
+            self.transaction_table.column(
+                column,
+                width=widths[column],
+                anchor="center"
+            )
+
+        scrollbar = ttk.Scrollbar(
+            table_frame,
+            orient="vertical",
+            command=self.transaction_table.yview
+        )
+
+        self.transaction_table.configure(
+            yscrollcommand=scrollbar.set
+        )
+
+        self.transaction_table.pack(
+            side="left",
+            fill="both",
+            expand=True
+        )
+
+        scrollbar.pack(side="right", fill="y")
+
+    # -------------------- REGISTER ACCOUNT --------------------
+
+    def register_account(self):
+
+        window = tk.Toplevel(self.root)
+        window.title("Register New Account")
+        window.geometry("430x570")
+        window.configure(bg=BG)
+        window.resizable(False, False)
+        window.transient(self.root)
+        window.grab_set()
+
+        tk.Label(
+            window,
+            text="CREATE NEW ACCOUNT",
+            bg=BG,
+            fg=GREEN,
+            font=("Arial", 19, "bold")
+        ).pack(pady=20)
+
+        form = tk.Frame(window, bg=PANEL)
+        form.pack(fill="both", expand=True, padx=22, pady=10)
+
+        entries = {}
+
+        def add_field(label, key, show=None):
+
+            tk.Label(
+                form,
+                text=label,
+                bg=PANEL,
+                fg=WHITE,
+                font=("Arial", 10, "bold")
+            ).pack(anchor="w", padx=18, pady=(10, 3))
+
+            entry = tk.Entry(
+                form,
+                bg=BG,
+                fg=WHITE,
+                insertbackground=WHITE,
+                relief="flat",
+                font=("Arial", 11),
+                show=show
+            )
+
+            entry.pack(fill="x", padx=18, ipady=7)
+            entries[key] = entry
+
+        add_field("Full Name", "name")
+        add_field("Phone Number", "phone")
+
+        tk.Label(
+            form,
+            text="Account Type",
+            bg=PANEL,
+            fg=WHITE,
+            font=("Arial", 10, "bold")
+        ).pack(anchor="w", padx=18, pady=(10, 3))
+
+        account_type = ttk.Combobox(
+            form,
+            values=["Personal", "Merchant"],
+            state="readonly"
+        )
+        account_type.current(0)
+        account_type.pack(fill="x", padx=18, ipady=5)
+
+        add_field("Create 4-Digit PIN", "pin", "*")
+        add_field("Confirm PIN", "confirm_pin", "*")
+        add_field("Initial Deposit (GH₵)", "balance")
+
+        def save_new_account():
+
+            name = entries["name"].get().strip()
+            phone = entries["phone"].get().strip()
+            pin = entries["pin"].get().strip()
+            confirm_pin = entries["confirm_pin"].get().strip()
+            balance_text = entries["balance"].get().strip()
+
+            if not all([name, phone, pin, confirm_pin, balance_text]):
+                messagebox.showerror(
+                    "Missing Information",
+                    "Please fill in all the fields.",
+                    parent=window
+                )
+                return
+
+            if not phone.isdigit() or len(phone) != 10:
+                messagebox.showerror(
+                    "Invalid Phone Number",
+                    "Enter a valid 10-digit Ghana phone number.",
+                    parent=window
+                )
+                return
+
+            if any(account.phone == phone for account in self.accounts):
+                messagebox.showerror(
+                    "Account Exists",
+                    "An account with this phone number already exists.",
+                    parent=window
+                )
+                return
+
+            if len(pin) != 4 or not pin.isdigit():
+                messagebox.showerror(
+                    "Invalid PIN",
+                    "Your PIN must contain exactly 4 digits.",
+                    parent=window
+                )
+                return
+
+            if pin != confirm_pin:
+                messagebox.showerror(
+                    "PIN Mismatch",
+                    "The PINs you entered do not match.",
+                    parent=window
+                )
+                return
+
+            try:
+                balance = float(balance_text)
+
+                if balance < 0:
+                    raise ValueError
+
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid Balance",
+                    "Enter a valid starting balance.",
+                    parent=window
+                )
+                return
+
+            if account_type.get() == "Merchant":
+                new_account = MerchantAccount(
+                    name, phone, balance, pin
+                )
+            else:
+                new_account = Account(
+                    name, phone, balance, pin
+                )
+
+            self.accounts.append(new_account)
+
+            try:
+                save_accounts(self.accounts)
+            except OSError as error:
+                self.accounts.remove(new_account)
+                messagebox.showerror(
+                    "Save Error",
+                    f"Could not save the account:\n{error}",
+                    parent=window
+                )
+                return
+
+            window.destroy()
+            self.refresh_accounts()
+
+            self.account_box.current(len(self.accounts) - 1)
+            self.select_account()
+
+            messagebox.showinfo(
+                "Registration Successful",
+                f"{name}'s account has been registered and saved!"
+            )
+
+        self.make_button(
+            window,
+            "REGISTER ACCOUNT",
+            save_new_account
+        ).pack(fill="x", padx=22, pady=15)
+
+    # -------------------- ACCOUNT SELECTION --------------------
+
+    def refresh_accounts(self):
+
+        account_names = [
+            f"{account.name} - {account.phone}"
+            for account in self.accounts
+        ]
+
+        self.account_box["values"] = account_names
+
+    def select_account(self):
+
+        index = self.account_box.current()
+
+        if index < 0 or index >= len(self.accounts):
+            self.current_account = None
+            self.refresh()
+            return
+
+        self.current_account = self.accounts[index]
+        self.refresh()
+
+    def refresh(self):
+
+        if self.current_account is None:
+            self.balance_label.config(text="GH₵ 0.00")
+            self.account_info.config(text="No account selected")
+            self.clear_table()
+            return
+
+        account = self.current_account
+
+        account_type = (
+            "Merchant"
+            if isinstance(account, MerchantAccount)
+            else "Personal"
+        )
+
+        status = "LOCKED" if account.locked else "Active"
+
+        self.balance_label.config(
+            text=f"GH₵ {account.balance:,.2f}"
+        )
+
+        self.account_info.config(
+            text=(
+                f"{account.name} | {account.phone} | "
+                f"{account_type} Account | {status}"
+            )
+        )
+
+        self.clear_table()
+
+        for transaction in reversed(account.transactions):
+
+            self.transaction_table.insert(
+                "",
+                "end",
+                values=(
+                    transaction.timestamp,
+                    transaction.kind,
+                    f"{transaction.amount:,.2f}",
+                    f"{transaction.fee:,.2f}",
+                    f"{transaction.balance_after:,.2f}",
+                    transaction.note
+                )
+            )
+
+    def clear_table(self):
+
+        for item in self.transaction_table.get_children():
+            self.transaction_table.delete(item)
+
+    # -------------------- GENERAL HELPERS --------------------
+
+    def require_account(self):
+
+        if self.current_account is None:
+            messagebox.showwarning(
+                "No Account Selected",
+                "Please register or select an account first."
+            )
+            return False
+
+        return True
+
+    def ask_pin(self, account):
+
+        pin = simpledialog.askstring(
+            "PIN Protection",
+            f"Enter the 4-digit PIN for {account.name}:",
+            show="*",
+            parent=self.root
+        )
+
+        if pin is None:
+            return False
+
+        try:
+            account.check_pin(pin)
+            save_accounts(self.accounts)
+            return True
+
+        except (ValueError, AccountLockedError) as error:
+            save_accounts(self.accounts)
+            self.refresh()
+            messagebox.showerror("PIN Error", str(error))
+            return False
+
+    def get_amount(self):
+
+        amount = simpledialog.askfloat(
+            "Enter Amount",
+            "Enter amount in GH₵:",
+            minvalue=0.01,
+            parent=self.root
+        )
+
+        return amount
+
+    def save_and_refresh(self):
+
+        save_accounts(self.accounts)
+        self.refresh()
+
+    # -------------------- DEPOSIT --------------------
+
+    def deposit(self):
+
+        if not self.require_account():
+            return
+
+        amount = self.get_amount()
+
+        if amount is None:
+            return
+
+        try:
+            self.current_account.deposit(amount)
+            self.save_and_refresh()
+
+            messagebox.showinfo(
+                "Deposit Successful",
+                f"GH₵{amount:,.2f} deposited successfully."
+            )
+
+        except (ValueError, OSError) as error:
+            messagebox.showerror("Deposit Error", str(error))
+
+    # -------------------- WITHDRAW --------------------
+
+    def withdraw(self):
+
+        if not self.require_account():
+            return
+
+        account = self.current_account
+
+        if not self.ask_pin(account):
+            return
+
+        amount = self.get_amount()
+
+        if amount is None:
+            return
+
+        try:
+            fee = account.fee_for(amount)
+            account.withdraw(amount)
+            self.save_and_refresh()
+
+            messagebox.showinfo(
+                "Withdrawal Successful",
+                f"Amount: GH₵{amount:,.2f}\n"
+                f"Fee: GH₵{fee:,.2f}\n"
+                f"Total deducted: GH₵{amount + fee:,.2f}"
+            )
+
+        except (ValueError, InsufficientFundsError, OSError) as error:
+            messagebox.showerror("Withdrawal Error", str(error))
+
+    # -------------------- SEND MONEY --------------------
+
+    def send_money(self):
+
+        if not self.require_account():
+            return
+
+        sender = self.current_account
+
+        if not self.ask_pin(sender):
+            return
+
+        receiver_phone = simpledialog.askstring(
+            "Send Money",
+            "Enter receiver's 10-digit phone number:",
+            parent=self.root
+        )
+
+        if receiver_phone is None:
+            return
+
+        receiver_phone = receiver_phone.strip()
+
+        receiver = next(
+            (
+                account for account in self.accounts
+                if account.phone == receiver_phone
+            ),
+            None
+        )
+
+        if receiver is None:
+            messagebox.showerror(
+                "Account Not Found",
+                "No registered account has that phone number."
+            )
+            return
+
+        amount = self.get_amount()
+
+        if amount is None:
+            return
+
+        try:
+            fee = sender.fee_for(amount)
+
+            sender.transfer_to(receiver, amount)
+
+            self.save_and_refresh()
+
+            messagebox.showinfo(
+                "Transfer Successful",
+                f"Money sent successfully!\n\n"
+                f"Receiver: {receiver.name}\n"
+                f"Amount sent: GH₵{amount:,.2f}\n"
+                f"Transaction fee: GH₵{fee:,.2f}\n"
+                f"Total deducted: GH₵{amount + fee:,.2f}"
+            )
+
+        except (
+            ValueError,
+            InsufficientFundsError,
+            LimitExceededError,
+            AccountLockedError,
+            OSError
+        ) as error:
+
+            self.save_and_refresh()
+            messagebox.showerror("Transfer Error", str(error))
+
+
+# -------------------- RUN APPLICATION --------------------
+
+if __name__ == "__main__":
+
+    root = tk.Tk()
+    app = MoMoApp(root)
+    root.mainloop()
